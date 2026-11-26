@@ -2,6 +2,8 @@
 // ChaoDown Poki — online ordering (order.html)
 // ================================================================
 
+import { orderingStatus, minutesUntilClose } from "./ordering-hours.js";
+
 // SQUARE SETTINGS. These two IDs are public and safe to have in the page.
 // The access token is secret and lives only in Cloudflare (SQUARE_ACCESS_TOKEN).
 // Testing instead: sandbox Application ID "sandbox-sq0idb-MlG1nF-JwifC3IhEuEXERA",
@@ -74,42 +76,15 @@ function showCategory(id) {
 
 // ---------- Ordering hours ----------
 
-// Same rules as orderingStatus() in src/menu.js, which the Worker enforces
-function orderingStatus(now = new Date()) {
-  const h = MENU.hours;
-  if (!h.enforced) return { open: true, message: "" };
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-US", {
-      timeZone: h.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-    }).formatToParts(now).map(p => [p.type, p.value])
-  );
-  const today = `${parts.year}-${parts.month}-${parts.day}`;
-  const minutes = Number(parts.hour) * 60 + Number(parts.minute);
-  const toMinutes = t => t.split(":").reduce((hh, mm) => Number(hh) * 60 + Number(mm));
-  const label = m => `${(Math.floor(m / 60) + 11) % 12 + 1}:${String(m % 60).padStart(2, "0")} ${m < 720 ? "AM" : "PM"}`;
-  const open = toMinutes(h.open);
-  const lastOrder = toMinutes(h.close) - h.lastOrderMinutes;
-
-  if (h.closedDates.includes(today)) {
-    return { open: false, message: "We're closed today, so online ordering is off. Please check back tomorrow." };
-  }
-  if (minutes < open) {
-    return { open: false, message: `Online ordering opens today at ${label(open)}. You can build your order now and check out then.` };
-  }
-  if (minutes >= lastOrder) {
-    return { open: false, message: `Online ordering is closed for today (last orders at ${label(lastOrder)}). We start taking orders again at ${label(open)}.` };
-  }
-  return { open: true, message: `Taking online orders until ${label(lastOrder)} today.` };
-}
-
 function checkHours() {
-  hours = orderingStatus();
+  const wasOpen = hours.open;
+  hours = orderingStatus(MENU.hours);
   const el = $("#hours-notice");
   el.textContent = hours.message;
   el.classList.toggle("closed", !hours.open);
   el.hidden = !hours.message;
   updateTotals();
+  if (hours.open !== wasOpen) renderPickup();
 }
 
 // ---------- Bowl helpers ----------
@@ -864,7 +839,7 @@ function checkPhone(showError) {
 
 // ---------- Pickup time ----------
 
-let pickupStatus = null;  // { busyExtra, busy, untilClose } from /api/status
+let pickupStatus = null;  // Kitchen status from /api/status
 let pickupMinutes = null; // the customer's pick
 
 const pickupLabel = m => m < 60 ? `${m} min` : ({ 60: "1 hr", 75: "1¼ hr", 90: "1½ hr" })[m] || `${m} min`;
@@ -879,7 +854,7 @@ async function loadPickupStatus() {
     setupTurnstile();
   } catch {
     // Couldn't check how busy we are: offer the usual times; the Worker still checks
-    if (!pickupStatus) pickupStatus = { busyExtra: 0, busy: false, untilClose: null };
+    if (!pickupStatus) pickupStatus = { busyExtra: 0, busy: false };
   }
   renderPickup();
 }
@@ -901,10 +876,13 @@ function prepMinutes() {
 // made (bigger orders, chicken, a busy kitchen) are greyed out.
 function renderPickup() {
   if (!pickupStatus || !$("#pickup-choices")) return;
-  const { busy: isBusy, busyExtra, untilClose } = pickupStatus;
+  const { busy: isBusy, busyExtra } = pickupStatus;
+  const untilClose = minutesUntilClose(MENU.hours);
   const prep = prepMinutes();
   const earliest = Math.min(MENU.pickup.maxMinutes, prep + busyExtra);
-  const choices = MENU.pickup.choices.filter(m => m >= earliest && (untilClose === null || m <= untilClose));
+  const choices = hours.open
+    ? MENU.pickup.choices.filter(m => m >= earliest && (untilClose === null || m <= untilClose))
+    : [];
   if (!choices.includes(pickupMinutes)) pickupMinutes = null;
 
   $("#prep-note").textContent = cart.length
@@ -923,7 +901,7 @@ function renderPickup() {
   } else if (isBusy) {
     notice.textContent = `We're busy right now, so pickup times are a little later than usual. Wait times might vary. Thanks for your patience!`;
   }
-  notice.hidden = !(isBusy || !choices.length);
+  notice.hidden = !hours.open || !(isBusy || !choices.length);
 }
 
 // ---------- Bot check (Cloudflare Turnstile) ----------
@@ -1124,7 +1102,7 @@ async function placeOrder(tokenize) {
     if (data.closed) checkHours();
     // The kitchen got busier while they were checking out: show the new times
     if (data.pickupChanged) {
-      pickupStatus = { busyExtra: data.busyExtra, busy: data.busy, untilClose: data.untilClose };
+      pickupStatus = { busyExtra: data.busyExtra, busy: data.busy };
       renderPickup();
     }
     if (res.status === 409 && Number.isInteger(data.total)) {
