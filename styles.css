@@ -1124,3 +1124,10 @@ button.btn { font: inherit; cursor: pointer; }
   .social-row { gap: 10px; }
   .social-row .social { padding: 8px 14px 8px 10px; }
 }
+
+/* ---------- Hours page ---------- */
+.hours-page { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); max-width: 760px; }
+.hours-page .info-card { align-self: start; }
+.hours td:first-child { padding-right: 12px; }
+.hours td:last-child { white-space: nowrap; }
+.hours + a { display: inline-block; margin-top: 12px; }

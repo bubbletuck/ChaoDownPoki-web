@@ -22,7 +22,7 @@ export const MENU = {
 
   // Online ordering hours, in the shop's time zone. Orders stop
   // `lastOrderMinutes` before closing so there's time to make them.
-  // Annual holidays are in ordering-hours.js. Add one-off closures here as "YYYY-MM-DD".
+  // Holiday hours are in ordering-hours.js. Add one-off closures here as "YYYY-MM-DD".
   hours: {
     // false = take orders any time (for testing). Set to true to enforce the hours below.
     enforced: true,

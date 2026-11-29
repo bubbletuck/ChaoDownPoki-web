@@ -1,21 +1,51 @@
-const HOLIDAY_CLOSE = "15:30";
-const FIXED_HOLIDAYS = {
-  "01-01": { closedFor: "New Year's Day" },
-  "12-24": { close: HOLIDAY_CLOSE },
-  "12-25": { closedFor: "Christmas Day" },
-  "12-31": { close: HOLIDAY_CLOSE },
+// ================================================================
+// Store and online ordering hours on holidays. Used by both the order
+// page (order.js) and the Worker (src/menu.js), so they always agree.
+// Regular hours and one-off closures are in MENU.hours in src/menu.js.
+// The holiday list shown to customers is in hours.html.
+// ================================================================
+
+// Give a holiday `closed: true`, or its own `close` time.
+export const HOLIDAYS = {
+  newYearsDay:     { name: "New Year's Day",   closed: true },
+  easter:          { name: "Easter",           closed: true },
+  halloween:       { name: "Halloween",        close: "15:30" },
+  thanksgivingEve: { name: "Thanksgiving Eve", close: "15:30" },
+  thanksgiving:    { name: "Thanksgiving",     closed: true },
+  christmasEve:    { name: "Christmas Eve",    close: "15:30" },
+  christmas:       { name: "Christmas Day",    closed: true },
 };
 
-function holidayFor(date) {
-  const fixed = FIXED_HOLIDAYS[date.toISOString().slice(5, 10)];
-  if (fixed) return fixed;
-  if (date.getUTCMonth() !== 10) return {};
+const ymd = (y, m, d) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 
-  const day = date.getUTCDate();
-  const weekday = date.getUTCDay();
-  if (weekday === 4 && day >= 22 && day <= 28) return { closedFor: "Thanksgiving" };
-  if (weekday === 3 && day >= 21 && day <= 27) return { close: HOLIDAY_CLOSE };
-  return {};
+// Each holiday's date in one year → { "YYYY-MM-DD": key in HOLIDAYS }
+export function holidayDates(year) {
+  // Thanksgiving: 4th Thursday of November
+  const nov1 = new Date(Date.UTC(year, 10, 1)).getUTCDay();
+  const thanks = 1 + (4 - nov1 + 7) % 7 + 21;
+  // Easter Sunday (Gregorian calendar)
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
+  const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - Math.floor(b / 4) - g + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - c % 4) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const n = h + l - 7 * m + 114;
+  return {
+    [ymd(year, 1, 1)]: "newYearsDay",
+    [ymd(year, Math.floor(n / 31), n % 31 + 1)]: "easter",
+    [ymd(year, 10, 31)]: "halloween",
+    [ymd(year, 11, thanks - 1)]: "thanksgivingEve",
+    [ymd(year, 11, thanks)]: "thanksgiving",
+    [ymd(year, 12, 24)]: "christmasEve",
+    [ymd(year, 12, 25)]: "christmas",
+  };
+}
+
+// Hours for a "YYYY-MM-DD" date → { closed, open, close, name } (name is "" on a normal day)
+export function hoursOn(hours, date) {
+  if (hours.closedDates.includes(date)) return { closed: true, name: "" };
+  const holiday = HOLIDAYS[holidayDates(Number(date.slice(0, 4)))[date]];
+  return { closed: false, open: hours.open, close: hours.close, ...holiday, name: holiday?.name || "" };
 }
 
 const toMinutes = time => {
@@ -26,63 +56,53 @@ const toMinutes = time => {
 const label = minutes =>
   `${Math.floor(minutes / 60) % 12 || 12}:${String(minutes % 60).padStart(2, "0")} ${minutes < 720 ? "AM" : "PM"}`;
 
-function shopDay(hours, now) {
+// The shop's date and minutes since midnight
+function shopClock(hours, now) {
   const parts = Object.fromEntries(
     new Intl.DateTimeFormat("en-US", {
       timeZone: hours.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", hourCycle: "h23",
     }).formatToParts(now).map(p => [p.type, p.value])
   );
-  const dateKey = `${parts.year}-${parts.month}-${parts.day}`;
-  // Use a UTC date to do calendar arithmetic on the shop's local date.
-  const date = new Date(`${dateKey}T00:00:00Z`);
-  const holiday = holidayFor(date);
-  return {
-    date,
-    minutes: Number(parts.hour) * 60 + Number(parts.minute),
-    close: toMinutes(holiday.close ?? hours.close),
-    shortened: Boolean(holiday.close),
-    closedFor: holiday.closedFor,
-    closed: Boolean(holiday.closedFor) || hours.closedDates.includes(dateKey),
-  };
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
 }
 
+function nextDate(date) {
+  const [y, m, d] = date.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d + 1));
+  return ymd(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+}
+
+// Is online ordering open right now? Returns { open, message }.
 export function orderingStatus(hours, now = new Date()) {
   if (!hours.enforced) return { open: true, message: "" };
-  const day = shopDay(hours, now);
-  const open = toMinutes(hours.open);
-  const lastOrder = day.close - hours.lastOrderMinutes;
-  const accepting = day.minutes >= open && day.minutes < lastOrder;
+  const { date, minutes } = shopClock(hours, now);
+  const day = hoursOn(hours, date);
 
-  if (day.closedFor) {
-    return { open: false, message: `We're closed for ${day.closedFor} today. Online ordering will resume tomorrow at ${label(open)}.` };
-  }
   if (day.closed) {
-    return { open: false, message: "We're closed today, so online ordering is off. Please check back tomorrow." };
+    return { open: false, message: `We're closed today${day.name ? ` for ${day.name}` : ""}, so online ordering is off.` };
   }
-  if (day.shortened) {
-    const tomorrow = new Date(day.date);
-    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-    const { closedFor } = holidayFor(tomorrow);
-    const tomorrowNotice = closedFor ? ` We're closed tomorrow for ${closedFor}.` : "";
-    const ended = day.minutes >= lastOrder ? "Online ordering has ended for today. " : "";
-    return {
-      open: accepting,
-      message: `${ended}Today's online ordering hours are ${label(open)}–${label(lastOrder)}.${tomorrowNotice}`,
-    };
+  const open = toMinutes(day.open);
+  const lastOrder = toMinutes(day.close) - hours.lastOrderMinutes;
+  const holiday = day.name ? `${day.name} hours today. ` : "";
+  if (minutes < open) {
+    return { open: false, message: `${holiday}Online ordering opens today at ${label(open)}. You can build your order now and check out then.` };
   }
-  if (day.minutes < open) {
-    return { open: false, message: `Online ordering opens today at ${label(open)}. You can build your order now and check out then.` };
+  if (minutes >= lastOrder) {
+    const tomorrow = hoursOn(hours, nextDate(date));
+    const next = tomorrow.closed
+      ? `We're closed tomorrow${tomorrow.name ? ` for ${tomorrow.name}` : ""}.`
+      : `We start taking orders again tomorrow at ${label(toMinutes(tomorrow.open))}.`;
+    return { open: false, message: `${holiday}Online ordering is closed for today (last orders at ${label(lastOrder)}). ${next}` };
   }
-  if (!accepting) {
-    return { open: false, message: `Online ordering is closed for today (last orders at ${label(lastOrder)}). We start taking orders again at ${label(open)}.` };
-  }
-  return { open: true, message: `Taking online orders until ${label(lastOrder)} today.` };
+  return { open: true, message: `${holiday}Taking online orders until ${label(lastOrder)} today.` };
 }
 
-// Pickup times must fit before the day's closing time.
+// Minutes until today's closing time, or null when hours aren't enforced.
+// Pickup times must fit before it.
 export function minutesUntilClose(hours, now = new Date()) {
   if (!hours.enforced) return null;
-  const day = shopDay(hours, now);
-  return day.closed ? 0 : day.close - day.minutes;
+  const { date, minutes } = shopClock(hours, now);
+  const day = hoursOn(hours, date);
+  return day.closed ? 0 : toMinutes(day.close) - minutes;
 }
