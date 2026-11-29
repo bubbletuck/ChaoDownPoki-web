@@ -20,6 +20,7 @@ import {
   MENU, bowlToLineItem, extraToLineItem, orderingStatus,
   prepMinutes, busyState, earliestPickup, pickupChoices, minutesUntilClose, normalizePhone, tipAmount,
 } from "./menu.js";
+import { upcomingHours } from "../ordering-hours.js";
 
 const SQUARE_VERSION = "2025-01-23";
 
@@ -147,7 +148,9 @@ async function createOrder(body, env) {
   const choices = pickupChoices(earliest);
   const pickupMinutes = Number(body.pickupMinutes);
   if (!choices.length) {
-    return json({ error: "It's too close to closing time for online orders. Please call us.", closed: true }, 403);
+    const { today } = upcomingHours(MENU.hours);
+    const early = today.early ? `We're closing early today at ${today.closeLabel} for ${today.name}, so it's` : "It's";
+    return json({ error: `${early} too close to closing time for online orders. Please call us at (916) 918-2936.`, closed: true }, 403);
   }
   if (!choices.includes(pickupMinutes)) {
     return json({

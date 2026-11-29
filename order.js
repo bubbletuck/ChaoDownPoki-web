@@ -2,7 +2,7 @@
 // ChaoDown Poki — online ordering (order.html)
 // ================================================================
 
-import { orderingStatus, minutesUntilClose } from "./ordering-hours.js";
+import { orderingStatus, minutesUntilClose, upcomingHours } from "./ordering-hours.js";
 
 // SQUARE SETTINGS. These two IDs are public and safe to have in the page.
 // The access token is secret and lives only in Cloudflare (SQUARE_ACCESS_TOKEN).
@@ -895,13 +895,41 @@ function renderPickup() {
       <span><strong>${pickupLabel(m)}</strong><small>${clockIn(m)}</small></span>
     </label>`).join("");
 
+  const lines = pickupNotices(choices, isBusy, untilClose);
   const notice = $("#busy-notice");
-  if (!choices.length) {
-    notice.textContent = "It's too close to closing time for online orders. Please call us at (916) 918-2936.";
-  } else if (isBusy) {
-    notice.textContent = `We're busy right now, so pickup times are a little later than usual. Wait times might vary. Thanks for your patience!`;
+  notice.textContent = lines.join("\n");
+  notice.hidden = !lines.length;
+}
+
+// What the box above the pickup times says: closed or closing early today,
+// too close to closing, busy, and a heads-up the day before a holiday.
+function pickupNotices(choices, isBusy, untilClose) {
+  const { today, tomorrow } = upcomingHours(MENU.hours);
+  const call = "Please call us at (916) 918-2936.";
+  const lines = [];
+
+  if (today.closed) {
+    lines.push(`We're closed today${today.name ? ` for ${today.name}` : ""}, so online ordering is off.`);
+  } else if (today.early && untilClose !== null && untilClose <= 0) {
+    lines.push(`We closed early today at ${today.closeLabel} for ${today.name}.`);
+  } else if (today.early && hours.open && !choices.length) {
+    lines.push(`We're closing early today at ${today.closeLabel} for ${today.name}, so it's too close to closing time for online orders. ${call}`);
+  } else if (today.early) {
+    lines.push(`We're closing early today at ${today.closeLabel} for ${today.name}.`);
+  } else if (hours.open && !choices.length) {
+    lines.push(`It's too close to closing time for online orders. ${call}`);
   }
-  notice.hidden = !hours.open || !(isBusy || !choices.length);
+
+  if (hours.open && choices.length && isBusy) {
+    lines.push("We're busy right now, so pickup times are a little later than usual. Wait times might vary. Thanks for your patience!");
+  }
+
+  if (tomorrow.closed && tomorrow.name) {
+    lines.push(`Heads up: we're closed tomorrow for ${tomorrow.name}.`);
+  } else if (tomorrow.early) {
+    lines.push(`Heads up: tomorrow we close early at ${tomorrow.closeLabel} for ${tomorrow.name}.`);
+  }
+  return lines;
 }
 
 // ---------- Bot check (Cloudflare Turnstile) ----------

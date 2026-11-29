@@ -98,6 +98,18 @@ export function orderingStatus(hours, now = new Date()) {
   return { open: true, message: `${holiday}Taking online orders until ${label(lastOrder)} today.` };
 }
 
+// Today's and tomorrow's hours, for notices. Each day is hoursOn() plus
+// `early` (a holiday that closes before the regular time) and `closeLabel` ("3:30 PM").
+export function upcomingHours(hours, now = new Date()) {
+  const { date } = shopClock(hours, now);
+  const describe = day => ({
+    ...day,
+    early: !day.closed && !!day.name && toMinutes(day.close) < toMinutes(hours.close),
+    closeLabel: day.closed ? "" : label(toMinutes(day.close)),
+  });
+  return { today: describe(hoursOn(hours, date)), tomorrow: describe(hoursOn(hours, nextDate(date))) };
+}
+
 // Minutes until today's closing time, or null when hours aren't enforced.
 // Pickup times must fit before it.
 export function minutesUntilClose(hours, now = new Date()) {

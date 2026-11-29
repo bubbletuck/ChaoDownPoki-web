@@ -739,6 +739,7 @@ button.btn { font: inherit; cursor: pointer; }
   border-left: 4px solid var(--mango);
   font-size: 0.9rem;
   font-weight: 500;
+  white-space: pre-line; /* each notice on its own line */
 }
 .confirm-pickup { font-size: 1.15rem; font-weight: 700; color: var(--sea); margin-bottom: 0.4em; }
 .prep-name small { color: var(--ink-soft); font-weight: 400; }
