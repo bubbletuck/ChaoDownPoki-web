@@ -30,6 +30,13 @@ let quote = null;      // exact totals from Square for the current cart
 let quoteSeq = 0;
 let quoteTimer;
 let card = null;       // Square card form
+let payments = null;   // Square Web Payments, kept to add the gift card field when asked
+let giftCard = null;   // Square gift card field, added when the customer opens it
+let giftBalance = null; // cents on the gift card, once checked for a split payment
+let checkingGift = false;
+// In a split payment the card pays at least this much of the order (before the tip).
+// Same as SPLIT_CARD_MIN in src/index.js.
+const SPLIT_CARD_MIN = 100;
 let paymentRequest = null, googlePay = null, applePay = null;  // phone wallets
 let tipPercent = 0;
 let busy = false;
@@ -768,6 +775,10 @@ function updateTotals() {
   const ready = !busy && hours.open && quote && cart.length > 0;
   const pay = $("#pay-btn");
   pay.disabled = !ready || !card;
+  const giftPay = $("#gift-pay-btn");
+  giftPay.disabled = !ready || !giftCard;
+  giftPay.textContent = busy ? "Placing your order…" : quote ? `Pay ${fmt(grandTotal())} with gift card` : "Pay with gift card";
+  renderSplit(ready);
   pay.textContent = busy ? "Placing your order…" : !hours.open ? "Online ordering is closed" : quote ? `Pay ${fmt(grandTotal())}` : "Pay";
 
   // Apple Pay / Google Pay show the same total
@@ -957,10 +968,10 @@ const resetTurnstile = () => { if (turnstileId !== null) window.turnstile.reset(
 
 // Square checks with the customer's bank (3D Secure) while making the card token,
 // and asks them to confirm in their bank's popup if the bank wants that.
-function verificationDetails(name, phone) {
+function verificationDetails(name, phone, amount = grandTotal()) {
   const [givenName, ...rest] = name.split(/\s+/);
   return {
-    amount: dollars(grandTotal()),  // including the tip
+    amount: dollars(amount),  // including the tip
     currencyCode: MENU.currency,
     intent: "CHARGE",
     customerInitiated: true,
@@ -983,9 +994,10 @@ async function initCard() {
     return;
   }
   try {
-    const payments = window.Square.payments(SQUARE_APP_ID, SQUARE_LOCATION_ID);
+    payments = window.Square.payments(SQUARE_APP_ID, SQUARE_LOCATION_ID);
     card = await payments.card();
     await card.attach("#card-container");
+    $("#gift-pay").hidden = false;
     initWallets(payments);
   } catch (err) {
     console.error(err);
@@ -1023,6 +1035,106 @@ async function initWallets(payments) {
   updateTotals();
 }
 
+// Square gift cards. The field is added the first time the customer opens it,
+// because Square's fields size themselves wrong inside a hidden box.
+async function toggleGiftCard() {
+  const box = $("#gift-box");
+  const opening = box.hidden;
+  box.hidden = !opening;
+  $("#gift-toggle").setAttribute("aria-expanded", String(opening));
+  if (!opening || giftCard || !payments) return;
+  try {
+    giftCard = await payments.giftCard();
+    await giftCard.attach("#gift-card-container");
+  } catch (err) {
+    console.error(err);
+    giftCard = null;
+    checkoutError("Gift cards couldn't load. Please refresh the page, or pay with a card.");
+  }
+  updateTotals();
+}
+
+// ---------- Split payment: gift card + card ----------
+
+// How much goes on each, from the checked balance: as much of the order as the gift
+// card holds, leaving at least SPLIT_CARD_MIN of it plus the tip for the card. Null if
+// it can't be split.
+function splitAmounts() {
+  if (giftBalance === null || !quote) return null;
+  const gift = Math.min(giftBalance, quote.total - SPLIT_CARD_MIN);
+  if (gift <= 0) return null;
+  return { gift, card: quote.total - gift + tipCents() };
+}
+
+function showSplit() {
+  giftBalance = null;
+  $("#split-box").hidden = false;
+  updateTotals();
+}
+
+function renderSplit(ready) {
+  if ($("#split-box").hidden) return;
+  const text = $("#split-text"), check = $("#split-check-btn"), pay = $("#split-pay-btn");
+  const split = splitAmounts();
+  check.hidden = giftBalance !== null;
+  check.disabled = checkingGift || busy || !giftCard;
+  check.textContent = checkingGift ? "Checking…" : "Check gift card balance";
+  pay.hidden = !split;
+  pay.disabled = !ready || !card || !giftCard || !split;
+  if (giftBalance === null) {
+    text.textContent = "Split the payment: check what's on your gift card, and we'll put the rest on a card.";
+  } else if (giftBalance === 0) {
+    text.textContent = "This gift card is empty. Please pay with a card.";
+  } else if (quote && giftBalance >= grandTotal()) {
+    text.textContent = `Your gift card has ${fmt(giftBalance)}, enough for this whole order. Use "Pay with gift card" above.`;
+    pay.hidden = true;
+  } else if (!split) {
+    text.textContent = quote ? "This order is too small to split. Please pay with a card." : "";
+  } else {
+    text.textContent = `Your gift card has ${fmt(giftBalance)}. We'll use ${fmt(split.gift)} from it and charge ${fmt(split.card)}` +
+      ` to the card you enter above${tipCents() ? " (including your tip)" : ""}.` +
+      (split.gift < giftBalance ? ` ${fmt(giftBalance - split.gift)} stays on your gift card.` : "");
+    pay.textContent = busy ? "Placing your order…" : `Pay ${fmt(split.card)} by card + ${fmt(split.gift)} gift card`;
+  }
+}
+
+async function checkGiftBalance() {
+  if (!giftCard || checkingGift) return;
+  checkoutError("");
+  checkingGift = true;
+  updateTotals();
+  try {
+    const result = await giftCard.tokenize();
+    if (result.status !== "OK") throw new Error(result.errors?.[0]?.message || "Please check your gift card number.");
+    const res = await fetch("/api/gift-card-balance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceId: result.token }),
+    }).catch(() => { throw new Error("Connection problem. Please try again."); });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "We couldn't check that gift card. Please try again.");
+    giftBalance = data.balance;
+  } catch (err) {
+    checkoutError(err.message);
+  } finally {
+    checkingGift = false;
+    updateTotals();
+  }
+}
+
+// Makes a token for the gift card and one for the card (with the bank check for
+// the card's share only), and places the order with both.
+function paySplit() {
+  const split = splitAmounts();
+  if (!split || !giftCard || !card) return;
+  placeOrder(async c => {
+    const gift = await giftCard.tokenize();
+    if (gift.status !== "OK") return gift;
+    const result = await card.tokenize(verificationDetails(c.name, c.phone, split.card));
+    return { ...result, giftToken: gift.token, giftAmount: split.gift };
+  }, "split");
+}
+
 function wireCheckout() {
   $("#cart-list").addEventListener("click", e => {
     const remove = e.target.closest(".ci-remove");
@@ -1057,6 +1169,12 @@ function wireCheckout() {
     e.preventDefault();
     if (card) placeOrder(c => card.tokenize(verificationDetails(c.name, c.phone)));
   });
+  $("#gift-toggle").addEventListener("click", toggleGiftCard);
+  $("#split-check-btn").addEventListener("click", checkGiftBalance);
+  $("#split-pay-btn").addEventListener("click", paySplit);
+  $("#gift-pay-btn").addEventListener("click", () => {
+    if (giftCard) placeOrder(() => giftCard.tokenize(), "giftCard");
+  });
   $("#google-pay-button").addEventListener("click", () => {
     if (googlePay) placeOrder(() => googlePay.tokenize());
   });
@@ -1065,10 +1183,10 @@ function wireCheckout() {
   });
 }
 
-// Checks the form, gets a payment token (card, Google Pay or Apple Pay), and
+// Checks the form, gets a payment token (card, gift card, Google Pay or Apple Pay), and
 // places the order. `tokenize` runs before anything else waits, because Apple
 // Pay only opens straight from the customer's tap.
-async function placeOrder(tokenize) {
+async function placeOrder(tokenize, method = "card") {
   if (busy) return;
   checkoutError("");
 
@@ -1099,7 +1217,7 @@ async function placeOrder(tokenize) {
     const result = await tokenizing;
     if (result.status === "Cancel" || result.status === "Abort") return;  // closed the Apple / Google Pay sheet
     if (result.status !== "OK") {
-      throw new Error(result.errors?.[0]?.message || "Please check your card details.");
+      throw new Error(result.errors?.[0]?.message || `Please check your ${method === "giftCard" ? "gift card number" : "card details"}.`);
     }
 
     attemptKey = attemptKey || crypto.randomUUID();
@@ -1115,6 +1233,9 @@ async function placeOrder(tokenize) {
           pickupMinutes,
           tipPercent,
           sourceId: result.token,
+          paymentMethod: method,
+          giftSourceId: result.giftToken,
+          giftAmount: result.giftAmount,
           expectedTotal: quote.total,
           idempotencyKey: attemptKey,
           turnstileToken: humanToken,
@@ -1128,6 +1249,8 @@ async function placeOrder(tokenize) {
 
     const data = await res.json().catch(() => ({}));
     if (data.closed) checkHours();
+    if (data.giftCardShort) showSplit();  // offer to split it with a card
+    if (data.recheckGift) { giftBalance = null; }
     // The kitchen got busier while they were checking out: show the new times
     if (data.pickupChanged) {
       pickupStatus = { busyExtra: data.busyExtra, busy: data.busy };
@@ -1156,7 +1279,8 @@ function showConfirmation(data, name) {
     <dt>Subtotal</dt><dd>${fmt(data.subtotal)}</dd>
     <dt>Tax</dt><dd>${fmt(data.tax)}</dd>
     ${data.tip ? `<dt>Tip</dt><dd>${fmt(data.tip)}</dd>` : ""}
-    <dt class="grand">Total paid</dt><dd class="grand">${fmt(data.totalPaid ?? data.total)}</dd>`;
+    <dt class="grand">Total paid</dt><dd class="grand">${fmt(data.totalPaid ?? data.total)}</dd>
+    ${data.giftCardPaid ? `<dt>Gift card</dt><dd>${fmt(data.giftCardPaid)}</dd><dt>Card</dt><dd>${fmt(data.cardPaid)}</dd>` : ""}`;
   $("#confirm-meta").innerHTML =
     `Order ID: ${esc(data.orderId)}` +
     (data.receiptUrl ? ` · <a href="${esc(data.receiptUrl)}" target="_blank" rel="noopener" class="text-link">View receipt</a>` : "");

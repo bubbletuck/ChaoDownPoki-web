@@ -20,7 +20,7 @@
 </head>
 <body class="order-page">
 
-<div class="announce test-banner" id="test-banner" hidden>Test mode: no real charges. Use card 4111 1111 1111 1111, any future date, any CVV, ZIP 94103.</div>
+<div class="announce test-banner" id="test-banner" hidden>Test mode: no real charges. Use card 4111 1111 1111 1111, any future date, any CVV, ZIP 94103. Gift card: 7783 3200 0000 0000.</div>
 
 <header class="site-header">
   <nav class="wrap nav" aria-label="Main">
@@ -197,6 +197,19 @@
               <div id="card-container"></div>
               <div id="turnstile-box" class="turnstile-box" hidden></div>
               <button type="submit" class="btn btn-primary pay-btn" id="pay-btn" disabled>Pay</button>
+              <div class="gift-pay" id="gift-pay" hidden>
+                <button type="button" class="gift-toggle text-link" id="gift-toggle" aria-expanded="false" aria-controls="gift-box">Have a gift card? Pay with it</button>
+                <div class="gift-box" id="gift-box" hidden>
+                  <div id="gift-card-container"></div>
+                  <button type="button" class="btn btn-primary pay-btn" id="gift-pay-btn" disabled>Pay with gift card</button>
+                  <p class="field-msg">The whole order goes on the gift card. If the balance isn't enough, you can split it with a card.</p>
+                  <div class="split-box" id="split-box" hidden>
+                    <p class="split-text" id="split-text" aria-live="polite"></p>
+                    <button type="button" class="btn btn-ghost pay-btn" id="split-check-btn">Check gift card balance</button>
+                    <button type="button" class="btn btn-primary pay-btn" id="split-pay-btn" hidden>Split payment</button>
+                  </div>
+                </div>
+              </div>
               <p class="form-msg error" id="checkout-error" role="alert" hidden></p>
               <p class="secure-note">Payments are processed securely by Square. We never see your card number.</p>
             </form>

@@ -7,6 +7,10 @@
 //                             idempotencyKey, turnstileToken, tipPercent }
 //                           (refused outside the ordering hours in src/menu.js, rate limited per IP,
 //                           and needs a Turnstile token once Turnstile is set up)
+//                           paymentMethod "giftCard": sourceId is a Square gift card
+//                           paymentMethod "split": giftSourceId + giftAmount go on a gift card, the rest
+//                           of the order and the tip on the card in sourceId
+// POST /api/gift-card-balance → { sourceId }               → { balance } in cents (rate limited per IP)
 //
 // A bowl looks like:
 //   { size: "regular", base: "white-rice", proteins: { salmon: 1, tuna: 1 }, prep: { salmon: "seared" },
@@ -32,7 +36,8 @@ export default {
       // no-cache: browsers re-check after every deploy, so the page and prices never disagree
       return json(MENU, 200, { "Cache-Control": "no-cache" });
     }
-    if (url.pathname === "/api/status" || url.pathname === "/api/quote" || url.pathname === "/api/create-order") {
+    if (url.pathname === "/api/status" || url.pathname === "/api/quote" || url.pathname === "/api/create-order"
+        || url.pathname === "/api/gift-card-balance") {
       // Names (never values) of missing settings, to make setup problems easy to spot
       const missing = ["SQUARE_ACCESS_TOKEN", "SQUARE_LOCATION_ID"].filter(name => !env[name]);
       if (missing.length) {
@@ -44,7 +49,7 @@ export default {
         return json({ error: "Method not allowed" }, 405, { Allow: "POST" });
       }
       const ip = request.headers.get("cf-connecting-ip") || "unknown";
-      if (url.pathname === "/api/create-order") {
+      if (url.pathname === "/api/create-order" || url.pathname === "/api/gift-card-balance") {
         const blocked = await rateLimited(ip, env);
         if (blocked) return json({ error: blocked }, 429);
       }
@@ -55,6 +60,11 @@ export default {
         return json({ error: "Invalid JSON body" }, 400);
       }
       if (url.pathname === "/api/quote") return quote(body, env);
+      if (url.pathname === "/api/gift-card-balance") {
+        const res = await giftCardBalance(body, env);
+        if (res.headers.get("X-Payment-Failed")) failedPayment(ip);  // guessing gift card numbers counts as declines
+        return res;
+      }
       // Bot check before anything touches Square
       if (!(await humanCheck(body.turnstileToken, ip, env))) {
         return json({ error: "Our security check didn't go through. Please wait a moment and try again.", turnstileFailed: true }, 403);
@@ -128,6 +138,11 @@ async function createOrder(body, env) {
   if (error) return json({ error }, 400);
 
   const { sourceId, customer = {}, pickupNote, expectedTotal, idempotencyKey } = body;
+  const giftCard = body.paymentMethod === "giftCard";  // only changes the wording of payment errors
+  const split = body.paymentMethod === "split";
+  if (split && (typeof body.giftSourceId !== "string" || !body.giftSourceId || !Number.isInteger(body.giftAmount) || body.giftAmount <= 0)) {
+    return json({ error: "Missing gift card details" }, 400);
+  }
 
   if (typeof sourceId !== "string" || !sourceId) {
     return json({ error: "Missing payment details" }, 400);
@@ -191,8 +206,10 @@ async function createOrder(body, env) {
     return json({ error: "Your total changed. Please review your order and try again.", ...totals(created) }, 409);
   }
 
-  // 2. Charge the card for the order total plus the tip, and attach the payment to the order.
   const tip = tipAmount(totals(created).subtotal, tipPercent);
+  if (split) return splitPayment({ env, key, created, tip, cardSource: sourceId, giftSource: body.giftSourceId, giftAmount: body.giftAmount, pickupMinutes, pickupTime });
+
+  // 2. Charge the card for the order total plus the tip, and attach the payment to the order.
   const paymentRes = await square(env, "/v2/payments", {
     idempotency_key: `${key}-pay`,
     source_id: sourceId,
@@ -203,7 +220,10 @@ async function createOrder(body, env) {
     autocomplete: true,
   });
   if (!paymentRes.ok) {
-    return json({ error: paymentMessage(paymentRes.errors), details: paymentRes.errors }, paymentRes.status, { "X-Payment-Failed": "1" });
+    // A gift card without enough on it: the page offers to split the payment with a card
+    const short = giftCard && ["INSUFFICIENT_FUNDS", "GIFT_CARD_AVAILABLE_AMOUNT"].includes(paymentRes.errors[0]?.code);
+    return json({ error: paymentMessage(paymentRes.errors, giftCard), details: paymentRes.errors, ...(short && { giftCardShort: true }) },
+      paymentRes.status, { "X-Payment-Failed": "1" });
   }
   const payment = paymentRes.data.payment;
   busy.orderTimes = [...busy.orderTimes, Date.now()];  // count it right away so the next customer sees the busier kitchen
@@ -218,6 +238,97 @@ async function createOrder(body, env) {
     ...totals(created),
     tip,
     totalPaid: created.total_money.amount + tip,
+  });
+}
+
+// ---------- Gift cards ----------
+
+// In a split payment the card pays at least this much of the order (before the tip),
+// so the card charge is never a few cents. Same as SPLIT_CARD_MIN in order.js.
+const SPLIT_CARD_MIN = 100;
+
+// The balance on a Square gift card, from a gift card token made by the page
+async function giftCardBalance(body, env) {
+  if (typeof body.sourceId !== "string" || !body.sourceId) return json({ error: "Missing gift card details" }, 400);
+  const res = await square(env, "/v2/gift-cards/from-nonce", { nonce: body.sourceId });
+  const card = res.ok ? res.data.gift_card : null;
+  if (!card) {
+    return json({ error: "We couldn't find that gift card. Please check the number." }, res.status || 400, { "X-Payment-Failed": "1" });
+  }
+  if (card.state !== "ACTIVE") return json({ error: "That gift card isn't active. Please pay with a card instead." }, 400);
+  return json({ balance: card.balance_money?.amount ?? 0 });
+}
+
+// Pays one order with a Square gift card plus a card. Square only allows this as:
+// a gift card payment on hold (partial authorization, never more than its balance),
+// a card payment on hold for the rest plus the tip (tips can't go on a partial gift
+// card payment), then PayOrder to take both. If any step fails, the holds are
+// cancelled so nothing is charged.
+async function splitPayment({ env, key, created, tip, cardSource, giftSource, giftAmount, pickupMinutes, pickupTime }) {
+  const total = created.total_money.amount;
+  const currency = created.total_money.currency;
+  const money = amount => ({ amount, currency });
+  if (giftAmount > total - SPLIT_CARD_MIN) {
+    return json({ error: "Your total changed. Please review your order and try again.", ...totals(created) }, 409);
+  }
+  const cancel = ids => Promise.all(ids.map(id => square(env, `/v2/payments/${id}/cancel`, {})));
+  const failed = (message, details, ids = []) => cancel(ids).then(() =>
+    json({ error: message, details }, 400, { "X-Payment-Failed": "1" }));
+
+  // 1. Hold the gift card amount the customer agreed to
+  const giftRes = await square(env, "/v2/payments", {
+    idempotency_key: `${key}-gift`,
+    source_id: giftSource,
+    amount_money: money(giftAmount),
+    accept_partial_authorization: true,
+    autocomplete: false,
+    order_id: created.id,
+    location_id: env.SQUARE_LOCATION_ID,
+  });
+  if (!giftRes.ok) return failed(paymentMessage(giftRes.errors, true), giftRes.errors);
+  const gift = giftRes.data.payment;
+  // Less on the card than when they checked: don't charge the card more than they saw
+  if (gift.amount_money.amount < giftAmount) {
+    return cancel([gift.id]).then(() => json({ error: "Your gift card balance has changed. Please check it again. Nothing was charged.", recheckGift: true }, 409));
+  }
+
+  // 2. Hold the rest of the order plus the tip on the card
+  const cardRes = await square(env, "/v2/payments", {
+    idempotency_key: `${key}-pay`,
+    source_id: cardSource,
+    amount_money: money(total - giftAmount),
+    ...(tip > 0 && { tip_money: money(tip) }),
+    autocomplete: false,
+    order_id: created.id,
+    location_id: env.SQUARE_LOCATION_ID,
+  });
+  if (!cardRes.ok) {
+    return failed(paymentMessage(cardRes.errors).replace("Your card was not charged.", "Nothing was charged."), cardRes.errors, [gift.id]);
+  }
+  const cardPayment = cardRes.data.payment;
+
+  // 3. Take both payments and mark the order paid
+  const payRes = await square(env, `/v2/orders/${created.id}/pay`, {
+    idempotency_key: `${key}-payorder`,
+    payment_ids: [gift.id, cardPayment.id],
+  });
+  if (!payRes.ok) {
+    return failed("Payment didn't go through. Nothing was charged. Please try again.", payRes.errors, [gift.id, cardPayment.id]);
+  }
+  busy.orderTimes = [...busy.orderTimes, Date.now()];
+
+  return json({
+    orderId: created.id,
+    paymentId: cardPayment.id,
+    status: "COMPLETED",
+    receiptUrl: cardPayment.receipt_url,
+    pickupMinutes,
+    pickupTime,
+    ...totals(created),
+    tip,
+    giftCardPaid: giftAmount,
+    cardPaid: total - giftAmount + tip,
+    totalPaid: total + tip,
   });
 }
 
@@ -337,8 +448,22 @@ function clockTime(date) {
   return new Intl.DateTimeFormat("en-US", { timeZone: MENU.hours.timeZone, hour: "numeric", minute: "2-digit" }).format(date);
 }
 
-function paymentMessage(errors = []) {
+function paymentMessage(errors = [], giftCard = false) {
   const code = errors[0]?.code;
+  if (giftCard) {
+    switch (code) {
+      case "INSUFFICIENT_FUNDS":
+      case "GIFT_CARD_AVAILABLE_AMOUNT":
+        return "Your gift card doesn't have enough on it for this order. You can split the payment between your gift card and a card, or pay with just a card. Your gift card was not charged.";
+      case "CARD_DECLINED":
+      case "GENERIC_DECLINE":
+      case "INVALID_CARD":
+      case "CARD_NOT_SUPPORTED":
+        return "That gift card didn't work. Please check the number, or pay with a card.";
+      default:
+        return "Payment didn't go through. Your gift card was not charged. Please try again.";
+    }
+  }
   switch (code) {
     case "CARD_DECLINED":
     case "GENERIC_DECLINE":
